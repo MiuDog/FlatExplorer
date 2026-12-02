@@ -15,19 +15,21 @@ export interface TouchDragHandlers {
 }
 
 /*
-TouchDropTarget：已通過驗證的觸控落點。
+TouchDropTarget：已通過驗證的觸控或桌面落點。
 
-kind: "reorder" | "move"，分別為手動順序與實體移動。
-target: TAbstractFile，排序參考項目或目的資料夾。
-row: HTMLElement，高亮顯示的列。
-after: boolean，排序是否插入目標後方；移動時固定 false。
+kind: "reorder" | "move" | "section"，分別為手動順序、實體移動與切換區段。
+target: TAbstractFile | null，排序參考項目或目的資料夾；切換區段時可為 null。
+row: HTMLElement，高亮顯示的列或區段容器。
+after: boolean，排序是否插入目標後方；移動與切換區段時固定 false。
+sectionId?: string，目的區段識別。
 
 */
 export interface TouchDropTarget {
-	kind: "reorder" | "move";
-	target: TAbstractFile;
+	kind: "reorder" | "move" | "section";
+	target: TAbstractFile | null;
 	row: HTMLElement;
 	after: boolean;
+	sectionId?: string;
 }
 
 export function getTouchDropKind(isFolder: boolean, ratio: number, manual: boolean): "move" | "before" | "after" | null {

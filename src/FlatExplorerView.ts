@@ -1,8 +1,23 @@
 import { HoverParent, HoverPopover, ItemView, Keymap, Menu, MenuItem, Notice, Platform, setIcon, setTooltip, TAbstractFile, TFile, TFolder, WorkspaceLeaf } from "obsidian";
 import type FlatExplorerPlugin from "./FlatExplorerPlugin";
 import { compareEntries, reorderPaths, SORT_LABELS } from "./explorer_preferences";
-import { findNativeExplorer, loadNativeExplorer, findDisplayMenuItem, NativeExplorer, retainCreationItems } from "./native_explorer";
+import { createSubmenu, findNativeExplorer, loadNativeExplorer, findDisplayMenuItem, NativeExplorer, retainCreationItems } from "./native_explorer";
 import { getFileIcon } from "./file_icons";
+import { SectionNameModal } from "./SectionNameModal";
+import {
+	assignItemToSection,
+	createFolderSection,
+	DEFAULT_SECTION_ID,
+	deleteFolderSection,
+	getItemSectionId,
+	isSectionNameTaken,
+	moveFolderSectionByOffset,
+	renameFolderSection,
+	reorderFolderSections,
+	ResolvedSection,
+	resolveFolderSections,
+	toggleFolderSectionCollapsed
+} from "./sections";
 import { TouchContextMenu } from "./TouchContextMenu";
 import { TouchFileDrag } from "./TouchFileDrag";
 import { getMovePath, getTouchDropKind, TouchDragHandlers, TouchDropTarget } from "./touch_drag";
@@ -20,6 +35,7 @@ showHidden: boolean，暫時顯示隱藏項目以便取消隱藏，不跨重啟�
 editing: boolean，重新命名期間避免重繪拆除輸入欄。
 lastNativeSort: string，輪詢時只在原生排序改變時重繪。
 draggedPath: string | null，本面板正在拖曳的直屬項目；不接受外部檔案拖放。
+draggedSectionId: string | null，本面板正在拖曳調整順序的區段識別。
 touchMenus: TouchContextMenu | null，行動裝置長按事件管理器，由子元件生命週期清理。
 touchDrag: TouchFileDrag | null，物件長按拖曳管理器。
 touchDrop: TouchDropTarget | null，目前通過驗證的放置目標。
@@ -80,6 +96,7 @@ export class FlatExplorerView extends ItemView implements HoverParent {
 	private editing = false;
 	private lastNativeSort = "";
 	private draggedPath: string | null = null;
+	private draggedSectionId: string | null = null;
 	private touchMenus: TouchContextMenu | null = null;
 	private touchDrag: TouchFileDrag | null = null;
 	private touchDrop: TouchDropTarget | null = null;
@@ -127,7 +144,7 @@ export class FlatExplorerView extends ItemView implements HoverParent {
 		}
 
 		this.registerDomEvent(this.contentEl, "contextmenu", (event) => {
-			if (event.target instanceof Element && !event.target.closest(".flat-explorer-row, .flat-explorer-toolbar, input"))
+			if (event.target instanceof Element && !event.target.closest(".flat-explorer-row, .flat-explorer-heading-row, .flat-explorer-toolbar, input"))
 				this.showBackgroundContext(event);
 		});
 		this.registerEvent(this.app.vault.on("create", () => this.refresh()));
@@ -151,6 +168,7 @@ export class FlatExplorerView extends ItemView implements HoverParent {
 	async onClose(): Promise<void> {
 		// 關閉面板時一併清理預覽浮窗。
 		this.draggedPath = null;
+		this.draggedSectionId = null;
 		this.dragSource = null;
 		this.stopDesktopAutoScroll();
 		this.touchMenus?.cancel();
@@ -161,7 +179,7 @@ export class FlatExplorerView extends ItemView implements HoverParent {
 	}
 
 	refresh(): void {
-		if (this.editing || this.draggedPath || this.movingFile)
+		if (this.editing || this.draggedPath || this.draggedSectionId || this.movingFile)
 			return;
 
 		// 依編輯區分頁取得位置；不存在的資料夾回到根目錄。
@@ -250,11 +268,11 @@ export class FlatExplorerView extends ItemView implements HoverParent {
 			});
 		}
 
-		// 步驟 3：兩區標題與分隔線同行，所有項目保持平面對齊。
+		// 步驟 3：區段標題、右側收起／展開按鈕與平面內容列表。
 		const sections = this.contentEl.createDiv("nav-files-container flat-explorer-sections");
 		if (!Platform.isMobile) {
 			sections.addEventListener("dragover", (event) => {
-				if (this.draggedPath)
+				if (this.draggedPath || this.draggedSectionId)
 					this.updateDesktopAutoScroll(sections, event.clientY);
 			}, { capture: true });
 			sections.addEventListener("dragleave", (event) => {
@@ -264,26 +282,202 @@ export class FlatExplorerView extends ItemView implements HoverParent {
 		}
 
 		const headingId = `flat-explorer-${Math.random().toString(36).slice(2)}`;
+		const pathCollapsed = this.plugin.preferences.pathCollapsed;
 		const pathSection = sections.createEl("nav", { cls: "flat-explorer-path", attr: { "aria-labelledby": `${headingId}-path` } });
-		pathSection.createEl("h3", { text: "路徑", cls: "flat-explorer-heading", attr: { id: `${headingId}-path` } });
-		for (const item of ancestors)
-			this.renderRow(pathSection, item, true);
+		if (pathCollapsed)
+			pathSection.addClass("is-collapsed");
 
-		const contents = sections.createEl("section", { cls: "flat-explorer-contents", attr: { "aria-labelledby": `${headingId}-contents` } });
+		this.renderSectionHeader(pathSection, {
+			headingId: `${headingId}-path`,
+			title: "路徑",
+			collapsed: pathCollapsed,
+			showMobileMore: false,
+			onToggle: () => {
+				this.plugin.preferences.pathCollapsed = !this.plugin.preferences.pathCollapsed;
+				this.plugin.savePreferences();
+			},
+			onContext: (event) => this.showPathSectionContext(event)
+		});
+		if (!pathCollapsed) {
+			for (const item of ancestors)
+				this.renderRow(pathSection, item, true);
+		}
+
+		const contents = sections.createDiv("flat-explorer-contents");
 		if (this.lastNativeSort === "manual")
 			contents.addClass("flat-explorer-manual");
 
-		contents.createEl("h3", { text: "當前目錄", cls: "flat-explorer-heading", attr: { id: `${headingId}-contents` } });
-
-		// 步驟 4：過濾隱藏項，套用置頂與排序；preferences 沿用既有契約。
+		// 步驟 4：依資料夾設定分組過濾後項目，各區段獨立排序與置頂。
 		const preferences = { ...this.plugin.preferences, sortOrder: this.lastNativeSort };
-		const children = folder.children.filter((item) => this.showHidden || !hiddenPaths.includes(item.path));
-		children.sort((left, right) => compareEntries(left, right, preferences));
-		if (children.length === 0)
-			contents.createEl("p", { text: "此目錄沒有可顯示的項目。", cls: "flat-explorer-empty" });
+		const folderSections = resolveFolderSections(this.plugin.preferences.folderSections, folder.path);
+		const visibleChildren = folder.children.filter((item) => this.showHidden || !hiddenPaths.includes(item.path));
+		const grouped = new Map<string, TAbstractFile[]>();
+		for (const item of visibleChildren) {
+			const sectionId = getItemSectionId(this.plugin.preferences.folderSections, folder.path, item.path);
+			const list = grouped.get(sectionId);
+			if (list)
+				list.push(item);
+			else
+				grouped.set(sectionId, [item]);
+		}
 
-		for (const item of children)
-			this.renderRow(contents, item, false);
+		for (const [index, section] of folderSections.entries()) {
+			const sectionEl = contents.createEl("section", { cls: "flat-explorer-section", attr: { "aria-labelledby": `${headingId}-section-${index}` } });
+			sectionEl.dataset.sectionId = section.id;
+			if (section.collapsed)
+				sectionEl.addClass("is-collapsed");
+
+			const headingRow = this.renderSectionHeader(sectionEl, {
+				headingId: `${headingId}-section-${index}`,
+				title: section.name,
+				collapsed: section.collapsed,
+				showMobileMore: Platform.isMobile,
+				onToggle: () => this.toggleSectionCollapsed(folder, section.id),
+				onContext: (event) => this.showSectionContext(event, folder, section, index, folderSections.length)
+			});
+			if (!Platform.isMobile)
+				this.bindDesktopSectionDragging(sectionEl, headingRow, folder, section, folderSections.length > 1);
+
+			if (!section.collapsed) {
+				const body = sectionEl.createDiv("flat-explorer-section-body");
+				const sectionItems = [...(grouped.get(section.id) ?? [])].sort((left, right) => compareEntries(left, right, preferences));
+				if (sectionItems.length === 0) {
+					body.createEl("p", {
+						text: folderSections.length === 1 && section.isDefault ? "此目錄沒有可顯示的項目。" : "此區段沒有可顯示的項目。",
+						cls: "flat-explorer-empty"
+					});
+				}
+
+				for (const item of sectionItems)
+					this.renderRow(body, item, false);
+			}
+		}
+	}
+
+	private renderSectionHeader(parent: HTMLElement, options: {
+		headingId: string;
+		title: string;
+		collapsed: boolean;
+		showMobileMore: boolean;
+		onToggle: () => void;
+		onContext: (event: MouseEvent) => void;
+	}): HTMLElement {
+		const row = parent.createDiv("flat-explorer-heading-row");
+		const heading = row.createEl("h3", { cls: "flat-explorer-heading", attr: { id: options.headingId } });
+		heading.createSpan({ text: options.title, cls: "flat-explorer-heading-text" });
+
+		if (options.showMobileMore) {
+			const more = row.createDiv({ cls: "clickable-icon flat-explorer-section-more", attr: { role: "button", tabindex: "0", "aria-label": `${options.title}：區段選項` } });
+			setIcon(more, "ellipsis");
+			setTooltip(more, "區段選項");
+			more.addEventListener("click", (event) => {
+				event.stopPropagation();
+				options.onContext(event);
+			});
+			more.addEventListener("keydown", (event) => {
+				if (event.key === "Enter" || event.key === " ") {
+					event.preventDefault();
+					event.stopPropagation();
+					more.click();
+				}
+			});
+		}
+
+		const toggleLabel = `${options.collapsed ? "展開" : "收起"}區段：${options.title}`;
+		const toggle = row.createDiv({
+			cls: "clickable-icon flat-explorer-section-toggle",
+			attr: { role: "button", tabindex: "0", "aria-expanded": String(!options.collapsed), "aria-label": toggleLabel }
+		});
+		setIcon(toggle, options.collapsed ? "chevron-right" : "chevron-down");
+		setTooltip(toggle, options.collapsed ? "展開" : "收起");
+		toggle.addEventListener("click", (event) => {
+			event.stopPropagation();
+			options.onToggle();
+		});
+		toggle.addEventListener("keydown", (event) => {
+			if (event.key === "Enter" || event.key === " ") {
+				event.preventDefault();
+				event.stopPropagation();
+				toggle.click();
+			}
+		});
+
+		row.addEventListener("contextmenu", (event) => {
+			event.preventDefault();
+			event.stopPropagation();
+			options.onContext(event);
+		});
+		return row;
+	}
+
+	private promptCreateSection(folder: TFolder, assignFile?: TAbstractFile): void {
+		const folderPath = folder.path;
+		new SectionNameModal(this.app, {
+			title: "新增區段",
+			confirmText: "建立",
+			validate: (name) => {
+				if (!name)
+					return "區段名稱不得為空。";
+
+				if (isSectionNameTaken(this.plugin.preferences.folderSections, folderPath, name))
+					return "已有相同或保留的區段名稱。";
+
+				return null;
+			},
+			onSubmit: (name) => {
+				const id = `sec-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+				const created = createFolderSection(this.plugin.preferences.folderSections, folderPath, name, id);
+				let updated = created.folderSections;
+				if (assignFile && this.app.vault.getAbstractFileByPath(assignFile.path) === assignFile && folder.children.includes(assignFile))
+					updated = assignItemToSection(updated, folderPath, assignFile.path, created.section.id);
+
+				this.plugin.preferences.folderSections = updated;
+				this.plugin.savePreferences();
+			}
+		}).open();
+	}
+
+	private promptRenameSection(folder: TFolder, section: ResolvedSection): void {
+		const folderPath = folder.path;
+		new SectionNameModal(this.app, {
+			title: "重新命名區段",
+			initialValue: section.name,
+			confirmText: "儲存",
+			validate: (name) => {
+				if (!name)
+					return "區段名稱不得為空。";
+
+				if (isSectionNameTaken(this.plugin.preferences.folderSections, folderPath, name, section.id))
+					return "已有相同或保留的區段名稱。";
+
+				return null;
+			},
+			onSubmit: (name) => {
+				this.plugin.preferences.folderSections = renameFolderSection(this.plugin.preferences.folderSections, folderPath, section.id, name);
+				this.plugin.savePreferences();
+			}
+		}).open();
+	}
+
+	private deleteSection(folder: TFolder, section: ResolvedSection): void {
+		this.plugin.preferences.folderSections = deleteFolderSection(this.plugin.preferences.folderSections, folder.path, section.id);
+		this.plugin.savePreferences();
+		new Notice(`已刪除區段「${section.name}」，項目已移回當前目錄。`);
+	}
+
+	private toggleSectionCollapsed(folder: TFolder, sectionId: string): void {
+		this.plugin.preferences.folderSections = toggleFolderSectionCollapsed(this.plugin.preferences.folderSections, folder.path, sectionId);
+		this.plugin.savePreferences();
+	}
+
+	private moveSection(folder: TFolder, sectionId: string, direction: -1 | 1): void {
+		this.plugin.preferences.folderSections = moveFolderSectionByOffset(this.plugin.preferences.folderSections, folder.path, sectionId, direction);
+		this.plugin.savePreferences();
+	}
+
+	private assignFileToSection(folder: TFolder, filePath: string, sectionId: string): void {
+		this.plugin.preferences.folderSections = assignItemToSection(this.plugin.preferences.folderSections, folder.path, filePath, sectionId);
+		this.plugin.savePreferences();
 	}
 
 	private createToolbarButton(parent: HTMLElement, label: string, icon: string): HTMLElement {
@@ -499,8 +693,45 @@ export class FlatExplorerView extends ItemView implements HoverParent {
 		else
 			menu.addItem(configureHide);
 
+		if (this.currentFolder && this.currentFolder.children.includes(file))
+			this.addMoveToSectionMenuItem(menu, this.currentFolder, file);
+
 		if (Platform.isMobile && this.sortOrder() === "manual")
 			this.addMoveMenuItems(menu, file);
+	}
+
+	private addMoveToSectionMenuItem(menu: Menu, folder: TFolder, file: TAbstractFile): void {
+		const populate = (targetMenu: Menu): void => {
+			const folderSections = resolveFolderSections(this.plugin.preferences.folderSections, folder.path);
+			const currentId = getItemSectionId(this.plugin.preferences.folderSections, folder.path, file.path);
+			for (const section of folderSections) {
+				targetMenu.addItem((subItem) => subItem.setTitle(section.name).setChecked(section.id === currentId).onClick(() => {
+					if (section.id !== currentId)
+						this.assignFileToSection(folder, file.path, section.id);
+				}));
+			}
+
+			targetMenu.addSeparator();
+			targetMenu.addItem((subItem) => subItem.setTitle("建立新區段").setIcon("plus").onClick(() => this.promptCreateSection(folder, file)));
+		};
+
+		menu.addItem((item) => {
+			item.setSection("").setTitle("移至區段").setIcon("layout-list");
+			const submenu = !Platform.isMobile ? createSubmenu(item) : null;
+			if (submenu) {
+				populate(submenu);
+				return;
+			}
+
+			item.onClick((event) => {
+				const fallback = new Menu();
+				populate(fallback);
+				if (event instanceof MouseEvent)
+					fallback.showAtMouseEvent(event);
+				else
+					fallback.showAtPosition({ x: 0, y: 0 });
+			});
+		});
 	}
 
 	private addMoveMenuItems(menu: Menu, file: TAbstractFile): void {
@@ -519,11 +750,50 @@ export class FlatExplorerView extends ItemView implements HoverParent {
 		if (!this.currentFolder || this.sortOrder() !== "manual" || !this.currentFolder.children.includes(file))
 			return undefined;
 
+		const folderPath = this.currentFolder.path;
 		const preferences = this.plugin.preferences;
-		const visible = this.currentFolder.children.filter((item) => this.showHidden || !preferences.hidden.includes(item.path));
+		const sourceSectionId = getItemSectionId(preferences.folderSections, folderPath, file.path);
+		const visible = this.currentFolder.children.filter((item) => (this.showHidden || !preferences.hidden.includes(item.path)) && getItemSectionId(preferences.folderSections, folderPath, item.path) === sourceSectionId);
 		visible.sort((left, right) => compareEntries(left, right, preferences));
 		const target = visible[visible.indexOf(file) + direction];
 		return target && this.canReorder(file.path, target) ? target : undefined;
+	}
+
+	private addCreateSectionMenuItem(menu: Menu, folder: TFolder, withSeparator = true): void {
+		if (withSeparator)
+			menu.addSeparator();
+
+		menu.addItem((item) => item.setSection("flat-explorer-section").setTitle("新增區段").setIcon("list-plus").onClick(() => this.promptCreateSection(folder)));
+	}
+
+	private showPathSectionContext(event: MouseEvent): void {
+		const menu = new Menu();
+		const collapsed = this.plugin.preferences.pathCollapsed;
+		menu.addItem((item) => item.setTitle(collapsed ? "展開路徑" : "收起路徑").setIcon(collapsed ? "chevron-down" : "chevron-right").onClick(() => {
+			this.plugin.preferences.pathCollapsed = !this.plugin.preferences.pathCollapsed;
+			this.plugin.savePreferences();
+		}));
+		menu.showAtMouseEvent(event);
+	}
+
+	private showSectionContext(event: MouseEvent, folder: TFolder, section: ResolvedSection, index: number, total: number): void {
+		const menu = new Menu();
+		menu.addItem((item) => item.setTitle(section.collapsed ? "展開區段" : "收起區段").setIcon(section.collapsed ? "chevron-down" : "chevron-right").onClick(() => this.toggleSectionCollapsed(folder, section.id)));
+		if (!section.isDefault)
+			menu.addItem((item) => item.setTitle("重新命名區段").setIcon("pencil").onClick(() => this.promptRenameSection(folder, section)));
+
+		if (total > 1) {
+			menu.addItem((item) => item.setTitle("上移區段").setIcon("arrow-up").setDisabled(index === 0).onClick(() => this.moveSection(folder, section.id, -1)));
+			menu.addItem((item) => item.setTitle("下移區段").setIcon("arrow-down").setDisabled(index === total - 1).onClick(() => this.moveSection(folder, section.id, 1)));
+		}
+
+		menu.addItem((item) => item.setTitle("新增區段").setIcon("list-plus").onClick(() => this.promptCreateSection(folder)));
+		if (!section.isDefault) {
+			menu.addSeparator();
+			menu.addItem((item) => item.setTitle("刪除區段").setIcon("trash").setWarning(true).onClick(() => this.deleteSection(folder, section)));
+		}
+
+		menu.showAtMouseEvent(event);
 	}
 
 	private async showBackgroundContext(event: MouseEvent): Promise<void> {
@@ -534,15 +804,23 @@ export class FlatExplorerView extends ItemView implements HoverParent {
 
 		const native = this.nativeContext;
 		const folder = this.currentFolder;
-		if (!native || !folder) {
+		if (!folder)
+			return;
+
+		if (!native) {
 			new Notice("FlatExplorer：無法載入核心檔案列表的新增選單，請重新載入套件。");
+			const menu = new Menu();
+			this.addCreateSectionMenuItem(menu, folder, false);
+			menu.showAtMouseEvent(event);
 			return;
 		}
 
 		// 以真實當前目錄建立原生選單，確保新增資料夾、畫布與 Base 的目的地正確。
 		const ref = this.app.workspace.on("file-menu", (menu, target) => {
-			if (target === folder)
+			if (target === folder) {
 				retainCreationItems(menu);
+				this.addCreateSectionMenuItem(menu, folder);
+			}
 		});
 		try {
 			native.onFileContextMenu(event, folder);
@@ -580,7 +858,7 @@ export class FlatExplorerView extends ItemView implements HoverParent {
 		if (!isPath) {
 			row.draggable = true;
 			row.addEventListener("dragstart", (event) => {
-				if (this.editing || this.movingFile || this.app.vault.getAbstractFileByPath(file.path) !== file || !this.currentFolder?.children.includes(file)) {
+				if (this.editing || this.movingFile || this.draggedSectionId || this.app.vault.getAbstractFileByPath(file.path) !== file || !this.currentFolder?.children.includes(file)) {
 					event.preventDefault();
 					return;
 				}
@@ -616,6 +894,8 @@ export class FlatExplorerView extends ItemView implements HoverParent {
 			event.stopPropagation();
 			if (drop.kind === "move")
 				row.addClass("flat-explorer-drop-into");
+			else if (drop.kind === "section")
+				row.closest(".flat-explorer-section")?.addClass("flat-explorer-section-drop");
 			else
 				this.showInsertionLine(row, drop.after);
 
@@ -648,13 +928,125 @@ export class FlatExplorerView extends ItemView implements HoverParent {
 				return;
 			}
 
-			if (drop.kind === "reorder") {
+			if (drop.kind === "section" && drop.sectionId && this.currentFolder) {
+				this.assignFileToSection(this.currentFolder, sourcePath, drop.sectionId);
+				return;
+			}
+
+			if (drop.kind === "reorder" && drop.target) {
+				if (drop.sectionId && this.currentFolder)
+					this.plugin.preferences.folderSections = assignItemToSection(this.plugin.preferences.folderSections, this.currentFolder.path, sourcePath, drop.sectionId);
+
 				this.moveEntry(sourcePath, drop.target, drop.after);
 				return;
 			}
 
-			if (drop.target instanceof TFolder)
+			if (drop.kind === "move" && drop.target instanceof TFolder)
 				void this.moveFileToFolder(sourcePath, source, targetPath, drop.target);
+		});
+	}
+
+	private bindDesktopSectionDragging(sectionEl: HTMLElement, headingRow: HTMLElement, folder: TFolder, section: ResolvedSection, canReorderSections: boolean): void {
+		if (canReorderSections) {
+			headingRow.draggable = true;
+			headingRow.addEventListener("dragstart", (event) => {
+				if (this.editing || this.movingFile || this.draggedPath || event.target instanceof Element && event.target.closest(".clickable-icon")) {
+					event.preventDefault();
+					return;
+				}
+
+				event.stopPropagation();
+				this.draggedSectionId = section.id;
+				sectionEl.addClass("is-dragging-section");
+				if (event.dataTransfer) {
+					event.dataTransfer.effectAllowed = "move";
+					event.dataTransfer.setData("application/x-flat-explorer-section", section.id);
+				}
+			});
+			headingRow.addEventListener("dragend", () => {
+				this.draggedSectionId = null;
+				this.stopDesktopAutoScroll();
+				this.clearDragIndicators();
+				this.refresh();
+			});
+		}
+
+		sectionEl.addEventListener("dragover", (event) => {
+			if (this.draggedSectionId) {
+				if (this.draggedSectionId === section.id)
+					return;
+
+				event.preventDefault();
+				event.stopPropagation();
+				this.clearDragIndicators(false);
+				const rect = sectionEl.getBoundingClientRect();
+				const after = event.clientY >= rect.top + rect.height / 2;
+				sectionEl.addClass(after ? "flat-explorer-section-insert-after" : "flat-explorer-section-insert-before");
+				if (event.dataTransfer)
+					event.dataTransfer.dropEffect = "move";
+				return;
+			}
+
+			if (!this.draggedPath || !this.dragSource)
+				return;
+
+			const candidate = this.app.vault.getAbstractFileByPath(this.draggedPath);
+			if (candidate !== this.dragSource)
+				return;
+
+			const sourceSectionId = getItemSectionId(this.plugin.preferences.folderSections, folder.path, this.draggedPath);
+			if (sourceSectionId === section.id)
+				return;
+
+			event.preventDefault();
+			event.stopPropagation();
+			this.clearDragIndicators(false);
+			sectionEl.addClass("flat-explorer-section-drop");
+			if (event.dataTransfer)
+				event.dataTransfer.dropEffect = "move";
+		});
+		sectionEl.addEventListener("dragleave", (event) => {
+			if (event.relatedTarget instanceof Node && sectionEl.contains(event.relatedTarget))
+				return;
+
+			sectionEl.removeClass("flat-explorer-section-drop", "flat-explorer-section-insert-before", "flat-explorer-section-insert-after");
+		});
+		sectionEl.addEventListener("drop", (event) => {
+			if (this.draggedSectionId) {
+				event.preventDefault();
+				event.stopPropagation();
+				const sourceId = this.draggedSectionId;
+				const rect = sectionEl.getBoundingClientRect();
+				const after = event.clientY >= rect.top + rect.height / 2;
+				this.draggedSectionId = null;
+				this.stopDesktopAutoScroll();
+				this.clearDragIndicators();
+				if (sourceId !== section.id) {
+					this.plugin.preferences.folderSections = reorderFolderSections(this.plugin.preferences.folderSections, folder.path, sourceId, section.id, after);
+					this.plugin.savePreferences();
+				}
+				return;
+			}
+
+			if (!this.draggedPath || !this.dragSource)
+				return;
+
+			const sourcePath = this.draggedPath;
+			const expectedSource = this.dragSource;
+			const sourceSectionId = getItemSectionId(this.plugin.preferences.folderSections, folder.path, sourcePath);
+			if (sourceSectionId === section.id)
+				return;
+
+			event.preventDefault();
+			event.stopPropagation();
+			this.draggedPath = null;
+			this.dragSource = null;
+			this.stopDesktopAutoScroll();
+			this.clearDragIndicators();
+			if (this.app.vault.getAbstractFileByPath(sourcePath) === expectedSource)
+				this.assignFileToSection(folder, sourcePath, section.id);
+			else
+				this.refresh();
 		});
 	}
 
@@ -676,12 +1068,23 @@ export class FlatExplorerView extends ItemView implements HoverParent {
 			return { drop: null, description: path ? "目標已有同名項目，不能放置" : "不能移入原位置、自身或子孫資料夾" };
 		}
 
+		const folder = this.currentFolder;
+		const sourceSectionId = !isPath && folder ? getItemSectionId(this.plugin.preferences.folderSections, folder.path, source.path) : DEFAULT_SECTION_ID;
+		const targetSectionId = !isPath && folder ? getItemSectionId(this.plugin.preferences.folderSections, folder.path, target.path) : DEFAULT_SECTION_ID;
+		const targetSectionName = !isPath && folder ? resolveFolderSections(this.plugin.preferences.folderSections, folder.path).find((section) => section.id === targetSectionId)?.name ?? "" : "";
+
 		if (kind === "before" || kind === "after") {
 			if (this.canReorder(source.path, target))
-				return { drop: { kind: "reorder", target, row, after: kind === "after" }, description: `排序：放在「${target.name}」${kind === "after" ? "之後" : "之前"}` };
+				return { drop: { kind: "reorder", target, row, after: kind === "after", sectionId: targetSectionId }, description: `排序：放在「${target.name}」${kind === "after" ? "之後" : "之前"}` };
+
+			if (!isPath && targetSectionId !== sourceSectionId)
+				return { drop: { kind: "section", target: null, row, after: false, sectionId: targetSectionId }, description: `移至區段：${targetSectionName}` };
 
 			return { drop: null, description: "不能跨置頂群組調整順序" };
 		}
+
+		if (!isPath && targetSectionId !== sourceSectionId)
+			return { drop: { kind: "section", target: null, row, after: false, sectionId: targetSectionId }, description: `移至區段：${targetSectionName}` };
 
 		return { drop: null, description: "此排序模式請拖至資料夾以移動" };
 	}
@@ -729,7 +1132,7 @@ export class FlatExplorerView extends ItemView implements HoverParent {
 			return;
 
 		const step = (): void => {
-			if (!this.draggedPath || !this.dragScrollSpeed || !this.dragScroller?.isConnected) {
+			if ((!this.draggedPath && !this.draggedSectionId) || !this.dragScrollSpeed || !this.dragScroller?.isConnected) {
 				this.stopDesktopAutoScroll();
 				return;
 			}
@@ -778,6 +1181,11 @@ export class FlatExplorerView extends ItemView implements HoverParent {
 			if (clearSource)
 				row.removeClass("is-dragging");
 		}
+		for (const section of Array.from(this.contentEl.querySelectorAll(".flat-explorer-section"))) {
+			section.removeClass("flat-explorer-section-drop", "flat-explorer-section-insert-before", "flat-explorer-section-insert-after");
+			if (clearSource)
+				section.removeClass("is-dragging-section");
+		}
 	}
 
 	private showInsertionLine(row: HTMLElement, after: boolean): void {
@@ -822,8 +1230,24 @@ export class FlatExplorerView extends ItemView implements HoverParent {
 					this.touchDrop = result.drop;
 					if (result.drop.kind === "move")
 						row.addClass("flat-explorer-drop-into");
+					else if (result.drop.kind === "section")
+						row.closest(".flat-explorer-section")?.addClass("flat-explorer-section-drop");
 					else
 						this.showInsertionLine(row, result.drop.after);
+				}
+			}
+		}
+		else if (this.currentFolder && this.draggedPath) {
+			const sectionEl = element?.closest<HTMLElement>(".flat-explorer-section");
+			const sectionId = sectionEl?.dataset.sectionId;
+			const candidate = this.app.vault.getAbstractFileByPath(this.draggedPath);
+			if (sectionEl && sectionId && this.contentEl.contains(sectionEl) && candidate === this.dragSource) {
+				const sourceSectionId = getItemSectionId(this.plugin.preferences.folderSections, this.currentFolder.path, this.draggedPath);
+				const section = resolveFolderSections(this.plugin.preferences.folderSections, this.currentFolder.path).find((item) => item.id === sectionId);
+				if (section && sectionId !== sourceSectionId) {
+					this.touchDrop = { kind: "section", target: null, row: sectionEl, after: false, sectionId };
+					sectionEl.addClass("flat-explorer-section-drop");
+					description = `移至區段：${section.name}`;
 				}
 			}
 		}
@@ -852,12 +1276,24 @@ export class FlatExplorerView extends ItemView implements HoverParent {
 			return;
 		}
 
-		if (drop.kind === "reorder") {
+		if (drop.kind === "section" && drop.sectionId && this.currentFolder) {
+			if (expectedSource && this.app.vault.getAbstractFileByPath(sourcePath) === expectedSource)
+				this.assignFileToSection(this.currentFolder, sourcePath, drop.sectionId);
+			else
+				this.refresh();
+
+			return;
+		}
+
+		if (drop.kind === "reorder" && drop.target) {
+			if (drop.sectionId && this.currentFolder)
+				this.plugin.preferences.folderSections = assignItemToSection(this.plugin.preferences.folderSections, this.currentFolder.path, sourcePath, drop.sectionId);
+
 			this.moveEntry(sourcePath, drop.target, drop.after);
 			return;
 		}
 
-		if (expectedSource && drop.target instanceof TFolder)
+		if (drop.kind === "move" && expectedSource && drop.target instanceof TFolder)
 			await this.moveFileToFolder(sourcePath, expectedSource, drop.row.dataset.path ?? "", drop.target);
 		else
 			this.refresh();

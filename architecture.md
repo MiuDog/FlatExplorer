@@ -7,10 +7,12 @@
 | 定義 | 原始碼 | 責任 |
 | --- | --- | --- |
 | FlatExplorerPlugin | [src/FlatExplorerPlugin.ts](src/FlatExplorerPlugin.ts) | 註冊入口、載入偏好、序列化保存與同步路徑。 |
-| FlatExplorerSettings | [src/FlatExplorerPlugin.ts](src/FlatExplorerPlugin.ts) | 使用 Obsidian 設定開關保存啟動還原偏好。 |
+| FlatExplorerSettings | [src/FlatExplorerPlugin.ts](src/FlatExplorerPlugin.ts) | 使用 Obsidian 設定開關保存啟動還原與可滑動標籤頁偏好。 |
 | ExplorerTabState | [src/tab_state.ts](src/tab_state.ts) | 一個編輯區分頁的目錄與隱藏項目暫顯狀態，並提供啟動還原與路徑同步純函式。 |
-| FlatExplorerView | [src/FlatExplorerView.ts](src/FlatExplorerView.ts) | 平面兩區、導覽、排序、拖曳排序與搬移、項目與空白選單、hover、就地改名。 |
-| ExplorerPreferences | [src/explorer_preferences.ts](src/explorer_preferences.ts) | pinned／hidden／manualOrder 路徑陣列、sortOrder 代碼與 resetTabOnStartup 開關。 |
+| FlatExplorerView | [src/FlatExplorerView.ts](src/FlatExplorerView.ts) | 平面區段、導覽、排序、拖曳排序與搬移、項目與空白選單、區段管理、hover、就地改名。 |
+| SectionNameModal | [src/SectionNameModal.ts](src/SectionNameModal.ts) | 建立與重新命名自訂區段的原生 Modal 對話框與名稱驗證。 |
+| ScrollableTabs | [src/ScrollableTabs.ts](src/ScrollableTabs.ts) | 為主視窗與彈出視窗的主編輯區分頁列套用固定寬度樣式、桌面滾輪橫向捲動及作用中分頁顯示。 |
+| ExplorerPreferences | [src/explorer_preferences.ts](src/explorer_preferences.ts) | pinned／hidden／manualOrder 路徑陣列、sortOrder 代碼、resetTabOnStartup、scrollableTabs、pathCollapsed 與 folderSections。 |
 | ExplorerHost | [src/native_explorer.ts](src/native_explorer.ts) | App 的核心啟用狀態相容契約。 |
 | NativeExplorer | [src/native_explorer.ts](src/native_explorer.ts) | 核心內部檔案總管介面，繼承 ItemView、HoverParent。 |
 | NativeRow | [src/native_explorer.ts](src/native_explorer.ts) | 本面板列的選單定位與 tooltip 文字資訊。 |
@@ -20,7 +22,7 @@
 | TouchContextMenu | [src/TouchContextMenu.ts](src/TouchContextMenu.ts) | 管理行動端長按、捲動取消及點擊／選單去重，不控制檔案操作。 |
 | TouchFileDrag | [src/TouchFileDrag.ts](src/TouchFileDrag.ts) | 物件長按啟動、預覽移動、邊緣捲動及結束手勢。 |
 | TouchDragHandlers | [src/touch_drag.ts](src/touch_drag.ts) | start／move／finish 協作契約，隔離手勢與檔案操作。 |
-| TouchDropTarget | [src/touch_drag.ts](src/touch_drag.ts) | kind、target、row、after 記錄已驗證排序或搬移落點。 |
+| TouchDropTarget | [src/touch_drag.ts](src/touch_drag.ts) | kind、target、row、after、sectionId 記錄已驗證排序、搬移或切換區段落點。 |
 
 ```mermaid
 classDiagram
@@ -35,6 +37,8 @@ classDiagram
 	Menu <|-- NativeMenu
 	FlatExplorerPlugin --> ExplorerPreferences : 持有與保存
 	FlatExplorerPlugin ..> FlatExplorerView : 註冊建立工廠
+	Component <|-- ScrollableTabs
+	FlatExplorerPlugin *-- ScrollableTabs : 管理可滑動標籤頁
 	FlatExplorerView --> FlatExplorerPlugin : 共用偏好
 	FlatExplorerView --> NativeExplorer : Adapter 代理
 	FlatExplorerView ..> DailyNotesHost : getFileIcon 讀取每日筆記設定
@@ -318,13 +322,25 @@ parsePreferences 的 paths 回呼只保留唯一字串，無效排序回 native�
 
 [esbuild.config.mjs](esbuild.config.mjs) 頂層選擇單次 build 或 context.watch，無自訂函式；產出 CommonJS main.js，obsidian 保留為宿主依賴。
 
-[tests/explorer_preferences.test.mjs](tests/explorer_preferences.test.mjs) 使用 esbuild 記憶體產出及 vm 載入純偏好模組；require 回呼只注入 instanceof 所需的 TFile／TFolder 替身。file 函式建立含 path、name、basename、stat.mtime／ctime 的檔案替身。九個 test 回呼驗證置頂及取消、六種排序的兩個優先群組、改名刪除後代邊界、無效設定、手動混排與新項目、前後拖放及不變性、模式切換與跨目錄保存、資料夾置頂與筆記混排，以及啟動分頁預設還原與舊設定相容；sort／map 回呼比較實際輸出順序。
+[tests/explorer_preferences.test.mjs](tests/explorer_preferences.test.mjs) 使用 esbuild 記憶體產出及 vm 載入純偏好模組；require 回呼只注入 instanceof 所需的 TFile／TFolder 替身。file 函式建立含 path、name、basename、stat.mtime／ctime 的檔案替身。十一個 test 回呼驗證置頂及取消、六種排序的兩個優先群組、改名刪除後代邊界、無效設定、手動混排與新項目、前後拖放及不變性、模式切換與跨目錄保存、資料夾置頂與筆記混排、啟動分頁預設還原與舊設定相容、可滑動標籤頁預設開啟與切換，以及區段與路徑收起設定預設與正規化；sort／map 回呼比較實際輸出順序。
+
+[tests/sections.test.mjs](tests/sections.test.mjs) 使用相同記憶體載入 [src/sections.ts](src/sections.ts)，六個 test 回呼驗證單資料夾多區段建立與保留／重複名稱檢查、單一項目僅隸屬單一區段、置頂僅作用於所屬區段、區段改名／收起展開／排版／刪除歸回預設區段、檔案與資料夾改名／搬移／刪除後的區段同步，以及損壞資料正規化。
 
 [tests/file_icons.test.mjs](tests/file_icons.test.mjs) 以相同載入策略測試圖示分類；normalizePath 替身僅處理測試需要的尾斜線。file 函式建立含 path／name／basename／extension 的替身，dailyHost 建立 enabled／folder／format 設定替身。三個 test 回呼驗證類型區分、有效日期與精確目錄邊界、日期子目錄及 Vault 根目錄；Moment 使用實際日期解析實作。
 
 [tests/touch_drag.test.mjs](tests/touch_drag.test.mjs) 使用相同記憶體載入方式，folder 函式建立 path／name／parent／isRoot 替身。五個 test 回呼驗證落點中央與邊緣、非手動模式、子層／父層／根目錄路徑、自身與子孫保護和同名前綴邊界，以及路徑區上層資料夾在所有高度比例下皆接受搬移。
 
 [tests/tab_state.test.mjs](tests/tab_state.test.mjs) 使用相同記憶體載入方式測試分頁狀態模組，五個 test 回呼驗證預設同時還原目前與背景分頁、停用時僅略過目前分頁、無開啟編輯分頁時的預設鍵、保留就緒前操作與無效儲存容錯，以及改名／搬移／刪除後的路徑同步。
+
+[tests/scrollable_tabs.test.mjs](tests/scrollable_tabs.test.mjs) 使用相同記憶體載入 [src/scrollable_tabs.ts](src/scrollable_tabs.ts)，四個 test 回呼驗證滾輪 `pixel`/`line`/`page` 換算、縮放與原生橫向手勢保留，以及作用中分頁捲入可視範圍的邊界計算。
+
+## 區段管理與排版
+
+[src/sections.ts](src/sections.ts) 維護各資料夾內的邏輯區段設定（`folderSections`，不等於實體資料夾）。每個資料夾預設包含 `當前目錄`（`__default__`）並可透過右鍵空白區「新增區段」或項目右鍵「移至區段 → 建立新區段」擴充多個自訂區段；所有區段（含上方 `路徑`）標題右側均配置「收起／展開」按鈕。`assignments` 僅映射直屬項目路徑至單一自訂區段 ID，確保同一項目同時僅出現於一個區段；`render()` 先依區段分組再對各區段各自執行 `compareEntries`，使置頂只影響該區段內順序。桌面端可直接拖曳區段標題重排順序或使用區段右鍵選單上移／下移／重新命名／刪除（項目自動回到 `當前目錄`），且支援拖曳項目跨區段移動。Vault 改名、搬移或刪除事件透過 `remapFolderSections` 同步資料夾鍵與直屬項目歸屬，實體搬至其他資料夾時自動移除原資料夾區段記錄。
+
+## 可滑動標籤頁
+
+`ScrollableTabs` 透過主編輯區（`.workspace-split.mod-root .workspace-tabs:not(.mod-stacked)`）的 `flat-explorer-scrollable-tabs` body 類別切換（排除 `.is-phone` 手機窄版版面），將 `.workspace-tab-header` 固定為 `var(--tab-width, 200px)` 且不壓縮，並於 `.workspace-tab-header-container-inner` 啟用隱藏捲軸的橫向捲動。桌面滾輪監聽支援主視窗與 `window-open` 彈出視窗，垂直滾輪透過 `getWheelScrollDelta` 轉為 `scrollLeft` 水平移動，同時保留 `Ctrl/Cmd` 縮放與觸控板原生橫向滑動；`active-leaf-change` 則以 `requestAnimationFrame` 呼叫 `getScrollIntoViewLeft` 將超出邊界的分頁標頭平滑捲入可視區。
 
 本機 .qa 為忽略版本控制的實機驗證暫存區。0.2.0 已通過 15 項 Obsidian 1.14.5 檢查：核心與第三方選單保留、不重複顯示控制、置頂順序及圖示、設定保存、Hide／Unhide、原生 hover-link、改名啟動與 Escape 取消、資料夾無斜線。測試前後還原偏好，不改名或刪除使用者筆記。實際視覺已由原生面板與選單截圖檢查；行動版與舊版本尚未實測。
 
@@ -344,7 +360,7 @@ parsePreferences 的 paths 回呼只保留唯一字串，無效排序回 native�
 | --- | --- |
 | package.json | name／version／description 識別套件；author 為 MiuDog；repository.type／url 指向 GitHub Git 儲存庫；private 防止 npm 意外發佈；main 指定產物；type 指定工具 ESM；scripts.dev 監看、build 型別檢查與建置、test 執行 Node 測試；devDependencies 為 esbuild／obsidian／typescript。 |
 | manifest.json | id 安裝目錄與識別；name 顯示名稱；version 發行版；minAppVersion 為套件最低目標，完整內部 API 僅確認 1.14.5；description 用途；author 為 MiuDog，authorUrl 為作者 GitHub；isDesktopOnly=false 支援行動載入，已模擬驗證，實機待驗證。 |
-| versions.json | 版本字串為鍵，最低 Obsidian 版本為值；0.6.0 至 0.9.0 對應 1.5.0，與 manifest 契約一致。 |
+| versions.json | 版本字串為鍵，最低 Obsidian 版本為值；0.6.0 至 0.11.0 對應 1.5.0，與 manifest 契約一致。 |
 | tsconfig.json | compilerOptions.target／module／moduleResolution 編譯環境；lib ES／DOM 型別；strict／noImplicitReturns／noUncheckedIndexedAccess 檢查；isolatedModules 配合 esbuild；skipLibCheck 跳過依賴；include 限定 src。 |
 | esbuild options | entryPoints 入口；bundle 合併；external 排除宿主；format／target 產物格式；outfile 檔名；sourcemap 開發啟用。 |
 

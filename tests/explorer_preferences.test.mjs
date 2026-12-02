@@ -118,3 +118,35 @@ test("啟動分頁預設還原，舊版設定不覆寫預設且可明確停用",
 	assert.equal(parsePreferences({ restoreTabOnStartup: false }).resetTabOnStartup, false);
 	assert.equal(parsePreferences({ resetTabOnStartup: true }).resetTabOnStartup, true);
 });
+
+test("可滑動標籤頁預設開啟，舊版設定不關閉且可明確停用", () => {
+	assert.equal(parsePreferences(null).scrollableTabs, true);
+	assert.equal(parsePreferences({}).scrollableTabs, true);
+	assert.equal(parsePreferences({ resetTabOnStartup: false }).scrollableTabs, true);
+	assert.equal(parsePreferences({ scrollableTabs: false }).scrollableTabs, false);
+});
+
+test("路徑與資料夾區段設定提供安全預設值與正規化解析", () => {
+	const defaults = parsePreferences(null);
+	assert.equal(defaults.pathCollapsed, false);
+	assert.deepEqual({ ...defaults.folderSections }, {});
+
+	const parsed = parsePreferences({
+		pathCollapsed: true,
+		folderSections: {
+			Notes: {
+				order: ["sec-1"],
+				sections: [{ id: "sec-1", name: "草稿", collapsed: false }],
+				defaultCollapsed: false,
+				assignments: { "Notes/A.md": "sec-1", "Notes/Bad.md": "missing" }
+			}
+		}
+	});
+	assert.equal(parsed.pathCollapsed, true);
+	assert.deepEqual(JSON.parse(JSON.stringify(parsed.folderSections.Notes)), {
+		order: ["__default__", "sec-1"],
+		sections: [{ id: "sec-1", name: "草稿", collapsed: false }],
+		defaultCollapsed: false,
+		assignments: { "Notes/A.md": "sec-1" }
+	});
+});

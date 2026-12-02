@@ -1,6 +1,8 @@
 import { Notice, Plugin, PluginSettingTab, Setting, WorkspaceLeaf } from "obsidian";
 import { FlatExplorerView, VIEW_TYPE } from "./FlatExplorerView";
 import { ExplorerPreferences, parsePreferences, remapPaths } from "./explorer_preferences";
+import { ScrollableTabs } from "./ScrollableTabs";
+import { remapFolderSections } from "./sections";
 import { ExplorerTabState, FALLBACK_TAB_ID, remapTabStateMap, restoreTabStates } from "./tab_state";
 
 export type { ExplorerTabState };
@@ -15,6 +17,7 @@ saveQueue: Promise<void>，序列化儲存，防止快速連點造成舊資料�
 tabStates: Map<string, ExplorerTabState>，以宿主版面持久化的分頁識別區分瀏覽狀態。
 tabStatesReady: boolean，是否已完成本次啟動的還原決策。
 pendingTabPersist: boolean，版面就緒前若有異動，於初始化後補存本機儲存。
+scrollableTabs: ScrollableTabs | null，管理主編輯區上方分頁列的可滑動樣式與滾輪操作。
 activeExplorerTab()：無輸入；WorkspaceLeaf | null，取得最近使用的編輯區分頁。
 tabState()：無輸入；ExplorerTabState | undefined，取得當前分頁狀態。
 rememberTabState(state: ExplorerTabState，瀏覽狀態；leaf: WorkspaceLeaf | null，目標分頁)：void，寫入此裝置 Vault 的分頁狀態。
@@ -24,6 +27,7 @@ remapTabStates(oldPath: string，原路徑；newPath: string | null，新路徑�
 
 onload()：輸入無；Promise<void>，載入設定、註冊入口與改名刪除同步；讀取失敗由宿主回報。
 savePreferences()：輸入無；void，重繪並排隊存檔；失敗通知，可再次操作重試。
+syncScrollableTabs()：輸入無；void，將可滑動分頁偏好同步至各視窗。
 refreshViews()：輸入無；void，通知所有 FlatExplorer 面板更新。
 activateView()：輸入無；Promise<void>，先載入 FlatExplorer，再重用或新建獨立面板，透過 revealLeaf 顯示桌面側欄或手機抽屜；宿主錯誤向外傳遞。
 
@@ -35,10 +39,13 @@ export default class FlatExplorerPlugin extends Plugin {
 	private tabStates = new Map<string, ExplorerTabState>();
 	private tabStatesReady = false;
 	private pendingTabPersist = false;
+	private scrollableTabs: ScrollableTabs | null = null;
 
 	async onload(): Promise<void> {
 		// 步驟 1：先還原顯示偏好，避免重啟時暫時顯示已隱藏項目。
 		this.preferences = parsePreferences(await this.loadData());
+		this.scrollableTabs = new ScrollableTabs(this.app, this.preferences.scrollableTabs);
+		this.addChild(this.scrollableTabs);
 
 		// 步驟 2：註冊面板、預覽來源與入口，清理由宿主生命週期管理。
 		this.registerView(VIEW_TYPE, (leaf) => new FlatExplorerView(leaf, this));
@@ -55,6 +62,7 @@ export default class FlatExplorerPlugin extends Plugin {
 			this.preferences.pinned = remapPaths(this.preferences.pinned, oldPath, file.path);
 			this.preferences.hidden = remapPaths(this.preferences.hidden, oldPath, file.path);
 			this.preferences.manualOrder = remapPaths(this.preferences.manualOrder, oldPath, file.path);
+			this.preferences.folderSections = remapFolderSections(this.preferences.folderSections, oldPath, file.path);
 			this.savePreferences();
 		}));
 		this.registerEvent(this.app.vault.on("delete", (file) => {
@@ -62,6 +70,7 @@ export default class FlatExplorerPlugin extends Plugin {
 			this.preferences.pinned = remapPaths(this.preferences.pinned, file.path, null);
 			this.preferences.hidden = remapPaths(this.preferences.hidden, file.path, null);
 			this.preferences.manualOrder = remapPaths(this.preferences.manualOrder, file.path, null);
+			this.preferences.folderSections = remapFolderSections(this.preferences.folderSections, file.path, null);
 			this.savePreferences();
 		}));
 	}
@@ -74,6 +83,10 @@ export default class FlatExplorerPlugin extends Plugin {
 			new Notice("FlatExplorer：設定儲存失敗，請再次操作重試。");
 			console.error("FlatExplorer: 設定儲存失敗", error);
 		});
+	}
+
+	syncScrollableTabs(): void {
+		this.scrollableTabs?.setEnabled(this.preferences.scrollableTabs);
 	}
 
 	refreshViews(): void {
@@ -171,7 +184,7 @@ FlatExplorerSettings：顯示並保存 FlatExplorer 的啟動偏好。
 
 plugin: FlatExplorerPlugin，讀取與保存設定。
 constructor(plugin: FlatExplorerPlugin，設定持有者)：建立 Obsidian 設定頁。
-display()：無輸入；void，繪製啟動還原開關。
+display()：無輸入；void，繪製啟動還原與可滑動分頁開關。
 
 */
 class FlatExplorerSettings extends PluginSettingTab {
@@ -187,6 +200,14 @@ class FlatExplorerSettings extends PluginSettingTab {
 			.setDesc("重新開啟 Obsidian 時，還原當前分頁的 FlatExplorer 目錄與顯示狀態。預設開啟；關閉此選項時從根目錄開始。")
 			.addToggle((toggle) => toggle.setValue(!this.plugin.preferences.resetTabOnStartup).onChange((value) => {
 				this.plugin.preferences.resetTabOnStartup = !value;
+				this.plugin.savePreferences();
+			}));
+		new Setting(this.containerEl)
+			.setName("可滑動標籤頁")
+			.setDesc("上方分頁按鈕維持固定寬度不因大量分頁縮小，超出寬度時可橫向滑動（電腦版可使用滑鼠滾輪）。")
+			.addToggle((toggle) => toggle.setValue(this.plugin.preferences.scrollableTabs).onChange((value) => {
+				this.plugin.preferences.scrollableTabs = value;
+				this.plugin.syncScrollableTabs();
 				this.plugin.savePreferences();
 			}));
 	}

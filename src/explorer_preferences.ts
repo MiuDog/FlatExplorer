@@ -1,4 +1,5 @@
 import { TAbstractFile, TFile, TFolder } from "obsidian";
+import { FolderSectionConfig, parseFolderSections } from "./sections";
 
 /*
 ExplorerPreferences：可序列化的個別 Vault 顯示偏好。
@@ -7,6 +8,9 @@ pinned: string[]，置頂檔案或資料夾路徑，改名時同步更新；Vaul
 hidden: string[]，隱藏項目路徑，不修改實體檔案。
 sortOrder: string，native、manual 或原生六種排序代碼；未知值回到 native。
 resetTabOnStartup: boolean，啟動時是否將當前分頁重設為根目錄；預設 false，啟動時還原上次目錄與顯示狀態。
+scrollableTabs: boolean，上方分頁列維持固定寬度並支援橫向滑動與滾輪捲動；預設 true。
+pathCollapsed: boolean，路徑區段是否收起；預設 false。
+folderSections: Record<string, FolderSectionConfig>，各資料夾的自訂區段、排版順序、收起狀態與項目分配；不等於實體資料夾。
 manualOrder: string[]，Vault 路徑的自訂順序，各目錄只比較自身直屬項目；未排序的新項目排在已保存項目之後。
 
 */
@@ -16,6 +20,9 @@ export interface ExplorerPreferences {
 	sortOrder: string;
 	manualOrder: string[];
 	resetTabOnStartup: boolean;
+	scrollableTabs: boolean;
+	pathCollapsed: boolean;
+	folderSections: Record<string, FolderSectionConfig>;
 }
 
 /* 排序代碼對應顯示名稱；native 表示讀取原生檔案總管目前排序。 */
@@ -39,7 +46,10 @@ export function parsePreferences(value: unknown): ExplorerPreferences {
 		hidden: paths(data.hidden),
 		sortOrder: typeof data.sortOrder === "string" && Object.prototype.hasOwnProperty.call(SORT_LABELS, data.sortOrder) ? data.sortOrder : "native",
 		manualOrder: paths(data.manualOrder),
-		resetTabOnStartup: data.resetTabOnStartup === true
+		resetTabOnStartup: data.resetTabOnStartup === true,
+		scrollableTabs: data.scrollableTabs !== false,
+		pathCollapsed: data.pathCollapsed === true,
+		folderSections: parseFolderSections(data.folderSections)
 	};
 }
 

@@ -64,6 +64,16 @@ interface NativeMenu extends Menu {
 	items: Array<MenuItem & { titleEl?: HTMLElement; section?: string; dom?: HTMLElement }>;
 }
 
+interface SubmenuMenuItem extends MenuItem {
+	setSubmenu?(): Menu;
+}
+
+export function createSubmenu(item: MenuItem): Menu | null {
+	// 桌面端優先使用原生子選單，行動端或不相容版本回傳 null 以便改用巢狀選單。
+	const candidate = item as SubmenuMenuItem;
+	return typeof candidate.setSubmenu === "function" ? candidate.setSubmenu() : null;
+}
+
 export function retainCreationItems(menu: Menu): void {
 	// 空白區只保留原生新增分區，沿用原始回呼及實際目錄，不暴露該目錄的刪除等操作。
 	const native = menu as NativeMenu;
